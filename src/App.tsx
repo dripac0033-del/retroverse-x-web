@@ -1,0 +1,600 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { ConsoleIcon } from './components/ConsoleIcon'
+import {
+  BUNDLED_GAMES,
+  CONSOLE_BY_ID,
+  CONSOLES,
+  detectConsoleByFilename,
+  formatBytes,
+  type LibraryGame,
+} from './data/consoles'
+import {
+  deleteSavedRom,
+  loadAllSavedRomMetas,
+  loadFavorites,
+  loadRecentId,
+  loadRomBuffer,
+  saveFavorites,
+  saveRecentId,
+  saveRomToDb,
+} from './services/romStorage'
+import { searchConsoleStrict, type StrictSearchResult } from './services/strictSearch'
+
+type Tab = 'home' | 'search' | 'consoles'
+
+interface ActiveSession {
+  game: LibraryGame
+  src: string
+  blobBuffer?: ArrayBuffer
+}
+
+const BASE = import.meta.env.BASE_URL
+
+export default function App() {
+  const [tab, setTab] = useState<Tab>('home')
+  const [savedGames, setSavedGames] = useState<LibraryGame[]>([])
+  const [favorites, setFavorites] = useState<Set<string>>(() => loadFavorites())
+  const [recentId, setRecentId] = useState<string | null>(() => loadRecentId())
+
+  // Home filters (first screen shows ALL games immediately)
+  const [homeQuery, setHomeQuery] = useState('')
+  const [homeConsole, setHomeConsole] = useState('ALL')
+
+  // Strict per-emulator web search state
+  const [searchConsole, setSearchConsole] = useState('nes')
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searchResults, setSearchResults] = useState<StrictSearchResult[]>([])
+  const [searching, setSearching] = useState(false)
+  const [searchError, setSearchError] = useState<string | null>(null)
+  const [savingId, setSavingId] = useState<string | null>(null)
+
+  // Player modal state
+  const [session, setSession] = useState<ActiveSession | null>(null)
+  const modalRef = useRef<HTMLDivElement>(null)
+  const iframeRef = useRef<HTMLIFrameElement>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+
+  const [toast, setToast] = useState<string | null>(null)
+  const notify = (msg: string) => {
+    setToast(msg)
+    window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3200)
+  }
+
+  useEffect(() => {
+    loadAllSavedRomMetas()
+      .then(setSavedGames)
+      .catch(() => {})
+  }, [])
+
+  // Handle postMessage handshake for IndexedDB / imported ROM blobs
+  useEffect(() => {
+    const onMessage = (ev: MessageEvent) => {
+      if (ev.data?.type === 'RETROVERSE_PLAYER_READY' && session?.blobBuffer && iframeRef.current?.contentWindow) {
+        const core = CONSOLE_BY_ID[session.game.consoleId]?.ejsCore ?? 'nes'
+        iframeRef.current.contentWindow.postMessage(
+          {
+            type: 'RETROVERSE_LOAD_ROM',
+            core,
+            title: session.game.title,
+            buffer: session.blobBuffer,
+          },
+          '*',
+        )
+      }
+    }
+    window.addEventListener('message', onMessage)
+    return () => window.removeEventListener('message', onMessage)
+  }, [session])
+
+  const allGames = useMemo(() => [...BUNDLED_GAMES, ...savedGames], [savedGames])
+
+  const homeConsoleIds = useMemo(() => {
+    const ids = Array.from(new Set(allGames.map((g) => g.consoleId))).sort()
+    return ['ALL', 'FAVS', ...ids]
+  }, [allGames])
+
+  const filteredHomeGames = useMemo(() => {
+    const q = homeQuery.trim().toLowerCase()
+    return allGames.filter((g) => {
+      const okConsole =
+        homeConsole === 'ALL' ? true : homeConsole === 'FAVS' ? favorites.has(g.id) : g.consoleId === homeConsole
+      const okQ =
+        !q ||
+        g.title.toLowerCase().includes(q) ||
+        g.consoleId.toLowerCase().includes(q) ||
+        g.extension.toLowerCase().includes(q) ||
+        g.genre.toLowerCase().includes(q)
+      return okConsole && okQ
+    })
+  }, [allGames, homeQuery, homeConsole, favorites])
+
+  const lastPlayed = useMemo(() => allGames.find((g) => g.id === recentId) ?? null, [allGames, recentId])
+
+  const toggleFav = (id: string) => {
+    setFavorites((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      saveFavorites(next)
+      return next
+    })
+  }
+
+  const launchGame = async (game: LibraryGame) => {
+    const cDef = CONSOLE_BY_ID[game.consoleId]
+    if (!cDef?.ejsCore) {
+      notify(`${cDef?.shortName ?? game.consoleId} requires the Android APK (RetroVerse X V2.1).`)
+      return
+    }
+    setRecentId(game.id)
+    saveRecentId(game.id)
+
+    if (game.storedInDb) {
+      const buf = await loadRomBuffer(game.id)
+      if (!buf) {
+        notify('Saved ROM buffer missing from browser storage.')
+        return
+      }
+      setSession({ game, src: `${BASE}player.html?mode=blob`, blobBuffer: buf })
+    } else if (game.romUrl) {
+      const src =
+        `${BASE}player.html?core=${encodeURIComponent(cDef.ejsCore)}` +
+        `&romUrl=${encodeURIComponent(game.romUrl)}` +
+        `&title=${encodeURIComponent(game.title)}`
+      setSession({ game, src })
+    }
+  }
+
+  const launchSearchResult = (res: StrictSearchResult) => {
+    const cDef = CONSOLE_BY_ID[res.consoleId]
+    if (!cDef?.ejsCore) {
+      notify(`${cDef?.shortName ?? res.consoleId} plays in the Android APK (downloadable locally).`)
+      return
+    }
+    const g: LibraryGame = {
+      id: res.id,
+      title: res.title,
+      consoleId: res.consoleId,
+      fileName: res.fileName,
+      extension: res.extension,
+      sizeBytes: res.sizeBytes,
+      developer: res.developer,
+      year: 0,
+      genre: cDef.shortName,
+      license: res.license,
+      description: res.description,
+      coverUrl: res.coverUrl,
+      romUrl: res.corsRomUrl,
+    }
+    void launchGame(g)
+  }
+
+  const saveSearchResultToLibrary = async (res: StrictSearchResult) => {
+    setSavingId(res.id)
+    try {
+      const resp = await fetch(res.corsRomUrl)
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
+      const buf = await resp.arrayBuffer()
+      const meta: LibraryGame = {
+        id: res.id,
+        title: res.title,
+        consoleId: res.consoleId,
+        fileName: res.fileName,
+        extension: res.extension,
+        sizeBytes: buf.byteLength,
+        developer: res.developer,
+        year: 0,
+        genre: CONSOLE_BY_ID[res.consoleId]?.shortName ?? res.consoleId,
+        license: res.license,
+        description: res.description,
+        coverUrl: res.coverUrl,
+        storedInDb: true,
+      }
+      await saveRomToDb(meta, buf)
+      setSavedGames((prev) => [...prev.filter((x) => x.id !== meta.id), meta])
+      notify(`Saved "${meta.title}" (${meta.extension}) to your Library!`)
+    } catch (e) {
+      notify(`Failed to save ROM: ${e instanceof Error ? e.message : 'CORS/network error'}`)
+    } finally {
+      setSavingId(null)
+    }
+  }
+
+  const handleImportFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return
+    let added = 0
+    for (const file of Array.from(files)) {
+      const detected = detectConsoleByFilename(file.name)
+      if (!detected) {
+        notify(`Unsupported extension: ${file.name}`)
+        continue
+      }
+      const ext = `.${(file.name.split('.').pop() ?? '').toUpperCase()}`
+      const buf = await file.arrayBuffer()
+      const meta: LibraryGame = {
+        id: `local_${file.name}_${file.size}`,
+        title: file.name.replace(/\.[^.]+$/, '').replace(/_/g, ' '),
+        consoleId: detected.id,
+        fileName: file.name,
+        extension: ext,
+        sizeBytes: file.size,
+        developer: 'Imported Legal ROM',
+        year: 0,
+        genre: detected.shortName,
+        license: 'User Provided',
+        description: `Imported locally (${ext}) for ${detected.name}.`,
+        storedInDb: true,
+      }
+      await saveRomToDb(meta, buf)
+      setSavedGames((prev) => [...prev.filter((x) => x.id !== meta.id), meta])
+      added++
+    }
+    if (added > 0) notify(`Imported ${added} ROM(s) into your browser Library!`)
+  }
+
+  const removeSaved = async (id: string) => {
+    await deleteSavedRom(id)
+    setSavedGames((prev) => prev.filter((x) => x.id !== id))
+    notify('Removed saved ROM from browser storage.')
+  }
+
+  const runStrictSearch = async (cid: string, q: string) => {
+    setSearching(true)
+    setSearchError(null)
+    try {
+      const items = await searchConsoleStrict(cid, q)
+      setSearchResults(items)
+      if (items.length === 0) {
+        setSearchError(`No Archive.org homebrew/PD files matched exact ${CONSOLE_BY_ID[cid]?.extensions.map((e) => '.' + e).join(', ')} format.`)
+      }
+    } catch (e) {
+      setSearchError(e instanceof Error ? e.message : 'Search failed.')
+    } finally {
+      setSearching(false)
+    }
+  }
+
+  const switchSearchConsole = (cid: string) => {
+    setSearchConsole(cid)
+    setSearchResults([])
+    setSearchError(null)
+  }
+
+  const openSearchForConsole = (cid: string) => {
+    setTab('search')
+    switchSearchConsole(cid)
+    void runStrictSearch(cid, '')
+  }
+
+  const enterFullscreen = () => {
+    modalRef.current?.requestFullscreen?.().catch(() => {})
+  }
+
+  const activeSearchDef = CONSOLE_BY_ID[searchConsole]
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="brand">
+          <div className="brand-mark">RX</div>
+          <div>
+            <h1>RETROVERSE X</h1>
+            <p>{allGames.length} games ready · 1.0x native timing · Strict format search</p>
+          </div>
+        </div>
+        <nav className="nav-tabs">
+          <button className={`tab-btn ${tab === 'home' ? 'active' : ''}`} onClick={() => setTab('home')}>
+            All Games ({allGames.length})
+          </button>
+          <button className={`tab-btn ${tab === 'search' ? 'active' : ''}`} onClick={() => setTab('search')}>
+            Auto-Search Web
+          </button>
+          <button className={`tab-btn ${tab === 'consoles' ? 'active' : ''}`} onClick={() => setTab('consoles')}>
+            Consoles ({CONSOLES.length})
+          </button>
+        </nav>
+      </header>
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        hidden
+        onChange={(e) => {
+          void handleImportFiles(e.target.files)
+          e.target.value = ''
+        }}
+      />
+
+      {/* ==================== TAB 1: ALL GAMES (FIRST SCREEN) ==================== */}
+      {tab === 'home' && (
+        <main>
+          {lastPlayed && (
+            <div className="continue-strip">
+              <ConsoleIcon consoleDef={CONSOLE_BY_ID[lastPlayed.consoleId]} size={46} />
+              <div className="continue-info">
+                <span className="badge badge-cyan">CONTINUE · {lastPlayed.extension}</span>
+                <strong>{lastPlayed.title}</strong>
+              </div>
+              <button className="btn-primary" onClick={() => void launchGame(lastPlayed)}>
+                ▶ Play
+              </button>
+            </div>
+          )}
+
+          <div className="controls-row">
+            <input
+              className="search-input"
+              placeholder="Filter all games by title, console, or extension (.nes, .sfc, .gb)..."
+              value={homeQuery}
+              onChange={(e) => setHomeQuery(e.target.value)}
+            />
+            <button className="btn-secondary" onClick={() => fileInputRef.current?.click()}>
+              + Import ROM
+            </button>
+            <button className="btn-primary" onClick={() => setTab('search')}>
+              Search By Format
+            </button>
+          </div>
+
+          <div className="chip-row">
+            {homeConsoleIds.map((cid) => {
+              const label =
+                cid === 'ALL'
+                  ? `ALL (${allGames.length})`
+                  : cid === 'FAVS'
+                    ? `FAVS (${favorites.size})`
+                    : `${cid.toUpperCase()} (${allGames.filter((g) => g.consoleId === cid).length})`
+              return (
+                <button
+                  key={cid}
+                  className={`chip ${homeConsole === cid ? 'active' : ''}`}
+                  onClick={() => setHomeConsole(cid)}
+                >
+                  {label}
+                </button>
+              )
+            })}
+          </div>
+
+          <div className="section-head">
+            <h2>All Games ({filteredHomeGames.length})</h2>
+            <span className="badge badge-green">1.0x Natural Speed</span>
+          </div>
+
+          <div className="games-grid">
+            {filteredHomeGames.map((game) => {
+              const cDef = CONSOLE_BY_ID[game.consoleId] ?? CONSOLES[0]
+              const isFav = favorites.has(game.id)
+              return (
+                <article key={game.id} className="game-card" style={{ borderColor: `${cDef.accent}44` }}>
+                  <div
+                    className="game-art"
+                    style={{ background: `linear-gradient(160deg, ${cDef.accent}40 0%, #090f20 80%)` }}
+                  >
+                    {game.coverUrl && <img src={game.coverUrl} alt={game.title} loading="lazy" />}
+                    <div className="art-top">
+                      <span className="badge badge-cyan" style={{ color: cDef.accent }}>
+                        {cDef.shortName} · {game.extension}
+                      </span>
+                      <button
+                        className={`fav-btn ${isFav ? 'on' : ''}`}
+                        onClick={() => toggleFav(game.id)}
+                        title="Favorite"
+                      >
+                        {isFav ? '♥' : '♡'}
+                      </button>
+                    </div>
+                    {!game.coverUrl && <ConsoleIcon consoleDef={cDef} size={64} />}
+                    <div className="art-bottom">
+                      {game.storedInDb ? (
+                        <button
+                          className="fav-btn"
+                          title="Delete saved ROM"
+                          onClick={() => void removeSaved(game.id)}
+                        >
+                          ✕
+                        </button>
+                      ) : (
+                        <span className="badge badge-green">{game.isBundled ? 'READY' : 'SAVED'}</span>
+                      )}
+                      <button className="play-fab" onClick={() => void launchGame(game)} title="Play Now">
+                        ▶
+                      </button>
+                    </div>
+                  </div>
+                  <div className="game-body">
+                    <h3 className="game-title" title={game.title}>
+                      {game.title}
+                    </h3>
+                    <div className="game-meta">
+                      {formatBytes(game.sizeBytes)} · {game.developer}
+                    </div>
+                  </div>
+                </article>
+              )
+            })}
+          </div>
+
+          <div
+            className="dropzone"
+            onDragOver={(e) => e.preventDefault()}
+            onDrop={(e) => {
+              e.preventDefault()
+              void handleImportFiles(e.dataTransfer.files)
+            }}
+          >
+            Drag &amp; drop your own legal ROM files here (auto-detected by exact extension and stored offline in your browser IndexedDB).
+          </div>
+        </main>
+      )}
+
+      {/* ==================== TAB 2: STRICT PER-EMULATOR WEB SEARCH ==================== */}
+      {tab === 'search' && (
+        <main>
+          <div className="controls-row">
+            <input
+              className="search-input"
+              placeholder={`Search legal ${activeSearchDef?.shortName ?? ''} homebrew / PD games...`}
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void runStrictSearch(searchConsole, searchQuery)
+              }}
+            />
+            <button
+              className="btn-primary"
+              disabled={searching}
+              onClick={() => void runStrictSearch(searchConsole, searchQuery)}
+            >
+              {searching ? 'Verifying files...' : `Search ${activeSearchDef?.shortName}`}
+            </button>
+          </div>
+
+          <div className="chip-row">
+            {CONSOLES.map((c) => (
+              <button
+                key={c.id}
+                className={`chip ${searchConsole === c.id ? 'active' : ''}`}
+                onClick={() => switchSearchConsole(c.id)}
+              >
+                {c.shortName}
+              </button>
+            ))}
+          </div>
+
+          {activeSearchDef && (
+            <div className="format-banner">
+              <div>
+                <strong>Strict format filter ({activeSearchDef.name}):</strong>{' '}
+                <span className="badge badge-cyan">
+                  {activeSearchDef.extensions.map((e) => `.${e}`).join(', ')}
+                </span>
+              </div>
+              <span className={`badge ${activeSearchDef.ejsCore ? 'badge-green' : 'badge-amber'}`}>
+                {activeSearchDef.ejsCore ? 'Playable in Browser' : 'Android APK Only'}
+              </span>
+            </div>
+          )}
+
+          {searchError && <div className="empty-box">{searchError}</div>}
+
+          {!searching && !searchError && searchResults.length === 0 && (
+            <div className="empty-box">
+              <p>
+                Every search inspects Archive.org file metadata in parallel and{' '}
+                <strong>strictly rejects</strong> PDFs, manuals, and ROMs from other consoles.
+              </p>
+              <button className="btn-primary" onClick={() => void runStrictSearch(searchConsole, searchQuery)}>
+                Find Verified {activeSearchDef?.shortName} Games
+              </button>
+            </div>
+          )}
+
+          <div className="search-list">
+            {searchResults.map((res) => {
+              const cDef = CONSOLE_BY_ID[res.consoleId] ?? CONSOLES[0]
+              const isSaved = savedGames.some((g) => g.id === res.id)
+              return (
+                <div key={res.id} className="result-card">
+                  <img
+                    className="result-thumb"
+                    src={res.coverUrl}
+                    alt={res.title}
+                    onError={(e) => {
+                      e.currentTarget.style.display = 'none'
+                    }}
+                  />
+                  <div className="result-info">
+                    <h3>{res.title}</h3>
+                    <p>{res.description}</p>
+                    <div className="badges-row">
+                      <span className="badge badge-cyan">{res.extension}</span>
+                      <span className="badge badge-violet">{formatBytes(res.sizeBytes)}</span>
+                      <span className="badge badge-green">{res.license}</span>
+                    </div>
+                  </div>
+                  <div className="result-actions">
+                    {cDef.ejsCore && (
+                      <button className="btn-primary" onClick={() => launchSearchResult(res)}>
+                        ▶ Play
+                      </button>
+                    )}
+                    <button
+                      className="btn-secondary"
+                      disabled={savingId === res.id || isSaved}
+                      onClick={() => void saveSearchResultToLibrary(res)}
+                    >
+                      {isSaved ? 'Saved' : savingId === res.id ? 'Saving...' : 'Save'}
+                    </button>
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </main>
+      )}
+
+      {/* ==================== TAB 3: CONSOLES EXPLORER ==================== */}
+      {tab === 'consoles' && (
+        <main>
+          <div className="section-head">
+            <h2>All Supported Systems ({CONSOLES.length})</h2>
+            <span className="badge badge-violet">Exact Extensions Enforced</span>
+          </div>
+          <div className="console-grid">
+            {CONSOLES.map((c) => (
+              <div key={c.id} className="console-card" style={{ borderColor: `${c.accent}55` }}>
+                <ConsoleIcon consoleDef={c} size={50} />
+                <div className="result-info">
+                  <h3>{c.name}</h3>
+                  <p>
+                    {c.year} · Formats: <strong>{c.extensions.map((e) => `.${e}`).join(', ')}</strong>
+                  </p>
+                  <div className="badges-row">
+                    <span className={`badge ${c.ejsCore ? 'badge-green' : 'badge-amber'}`}>
+                      {c.ejsCore ? 'Web Playable' : 'Android APK'}
+                    </span>
+                    <span className="badge badge-cyan">{c.family}</span>
+                  </div>
+                </div>
+                <button className="btn-secondary" onClick={() => openSearchForConsole(c.id)}>
+                  Find
+                </button>
+              </div>
+            ))}
+          </div>
+        </main>
+      )}
+
+      {/* ==================== FULLSCREEN EMULATORJS WASM PLAYER ==================== */}
+      {session && (
+        <div className="player-modal" ref={modalRef}>
+          <div className="player-bar">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <span className="badge badge-cyan">{session.game.extension}</span>
+              <strong style={{ fontSize: 14 }}>{session.game.title}</strong>
+            </div>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button className="btn-secondary" onClick={enterFullscreen}>
+                ⛶ Fullscreen
+              </button>
+              <button className="btn-danger" onClick={() => setSession(null)}>
+                ✕ Close
+              </button>
+            </div>
+          </div>
+          <iframe
+            ref={iframeRef}
+            className="player-frame"
+            src={session.src}
+            title={session.game.title}
+            allow="fullscreen; autoplay; gamepad"
+          />
+        </div>
+      )}
+
+      {toast && <div className="toast">{toast}</div>}
+    </div>
+  )
+}

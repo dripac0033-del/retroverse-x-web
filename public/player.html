@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <title>RetroVerse X Player</title>
+    <style>
+      html, body, #game {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #04060d;
+        color: #cfd8dc;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+      #status {
+        position: fixed;
+        inset: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        background: #04060d;
+        z-index: 2;
+      }
+      .spinner {
+        width: 36px;
+        height: 36px;
+        border: 3px solid rgba(0, 229, 255, 0.25);
+        border-top-color: #00e5ff;
+        border-radius: 50%;
+        animation: spin 0.8s linear infinite;
+      }
+      @keyframes spin { to { transform: rotate(360deg); } }
+    </style>
+  </head>
+  <body>
+    <div id="status">
+      <div class="spinner"></div>
+      <div id="statusText">Preparing EmulatorJS WebAssembly core...</div>
+    </div>
+    <div id="game"></div>
+    <script>
+      (function () {
+        var booted = false;
+
+        function startEmulator(cfg) {
+          if (booted) return;
+          booted = true;
+          var st = document.getElementById('status');
+          var stText = document.getElementById('statusText');
+          if (!cfg || !cfg.core || !cfg.romUrl) {
+            stText.textContent = 'Missing ROM or core parameter.';
+            return;
+          }
+          stText.textContent = 'Loading ' + (cfg.title || cfg.core) + ' at 1.0x native speed...';
+          window.EJS_player = '#game';
+          window.EJS_core = cfg.core;
+          window.EJS_gameUrl = cfg.romUrl;
+          window.EJS_gameName = cfg.title || 'RetroVerse Game';
+          window.EJS_pathtodata = 'https://cdn.emulatorjs.org/stable/data/';
+          window.EJS_color = '#00E5FF';
+          window.EJS_startOnLoaded = true;
+          window.EJS_defaultOptions = {
+            'vsync': 'enabled',
+            'audio_latency': '64',
+            'fastforward_ratio': '1.0'
+          };
+          var loader = document.createElement('script');
+          loader.src = 'https://cdn.emulatorjs.org/stable/data/loader.js';
+          loader.async = true;
+          loader.onload = function () {
+            if (st) st.style.display = 'none';
+          };
+          loader.onerror = function () {
+            stText.textContent = 'Failed to load EmulatorJS CDN. Check your internet connection.';
+          };
+          document.body.appendChild(loader);
+        }
+
+        var params = new URLSearchParams(window.location.search);
+        var mode = params.get('mode') || 'url';
+        if (mode === 'blob') {
+          window.addEventListener('message', function (ev) {
+            if (ev.data && ev.data.type === 'RETROVERSE_LOAD_ROM' && ev.data.buffer) {
+              var blob = new Blob([ev.data.buffer], { type: 'application/octet-stream' });
+              var blobUrl = URL.createObjectURL(blob);
+              startEmulator({
+                core: ev.data.core,
+                romUrl: blobUrl,
+                title: ev.data.title
+              });
+            }
+          });
+          if (window.parent && window.parent !== window) {
+            window.parent.postMessage({ type: 'RETROVERSE_PLAYER_READY' }, '*');
+          }
+        } else {
+          startEmulator({
+            core: params.get('core'),
+            romUrl: params.get('romUrl'),
+            title: params.get('title')
+          });
+        }
+      })();
+    </script>
+  </body>
+</html>
