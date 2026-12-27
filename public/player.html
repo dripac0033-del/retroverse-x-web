@@ -25,7 +25,10 @@
         gap: 12px;
         background: #04060d;
         z-index: 2;
+        padding: 20px;
+        text-align: center;
       }
+      #status.error { color: #ff8a80; }
       .spinner {
         width: 36px;
         height: 36px;
@@ -34,26 +37,38 @@
         border-radius: 50%;
         animation: spin 0.8s linear infinite;
       }
+      .hidden { display: none !important; }
       @keyframes spin { to { transform: rotate(360deg); } }
     </style>
   </head>
   <body>
     <div id="status">
-      <div class="spinner"></div>
+      <div class="spinner" id="spinner"></div>
       <div id="statusText">Preparing EmulatorJS WebAssembly core...</div>
     </div>
     <div id="game"></div>
     <script>
       (function () {
         var booted = false;
+        var readyTimer = null;
+
+        function showError(msg) {
+          var st = document.getElementById('status');
+          var sp = document.getElementById('spinner');
+          var stText = document.getElementById('statusText');
+          if (st) { st.style.display = 'flex'; st.classList.add('error'); }
+          if (sp) sp.classList.add('hidden');
+          if (stText) stText.textContent = msg;
+        }
 
         function startEmulator(cfg) {
           if (booted) return;
           booted = true;
+          if (readyTimer) { clearInterval(readyTimer); readyTimer = null; }
           var st = document.getElementById('status');
           var stText = document.getElementById('statusText');
           if (!cfg || !cfg.core || !cfg.romUrl) {
-            stText.textContent = 'Missing ROM or core parameter.';
+            showError('Missing ROM or emulator core parameter.');
             return;
           }
           stText.textContent = 'Loading ' + (cfg.title || cfg.core) + ' at 1.0x native speed...';
@@ -69,17 +84,27 @@
             'audio_latency': '64',
             'fastforward_ratio': '1.0'
           };
+          window.EJS_onGameStart = function () {
+            if (st) st.style.display = 'none';
+          };
+
           var loader = document.createElement('script');
           loader.src = 'https://cdn.emulatorjs.org/stable/data/loader.js';
           loader.async = true;
           loader.onload = function () {
-            if (st) st.style.display = 'none';
+            setTimeout(function () {
+              if (st && !st.classList.contains('error')) st.style.display = 'none';
+            }, 900);
           };
           loader.onerror = function () {
-            stText.textContent = 'Failed to load EmulatorJS CDN. Check your internet connection.';
+            showError('Failed to load EmulatorJS CDN. Check your internet connection or try again.');
           };
           document.body.appendChild(loader);
         }
+
+        window.addEventListener('unhandledrejection', function () {
+          if (!booted) showError('Failed to initialize ROM buffer.');
+        });
 
         var params = new URLSearchParams(window.location.search);
         var mode = params.get('mode') || 'url';
@@ -95,9 +120,19 @@
               });
             }
           });
-          if (window.parent && window.parent !== window) {
-            window.parent.postMessage({ type: 'RETROVERSE_PLAYER_READY' }, '*');
+          var pingCount = 0;
+          function pingParent() {
+            if (booted || pingCount++ > 25) {
+              if (readyTimer) { clearInterval(readyTimer); readyTimer = null; }
+              if (!booted) showError('Timed out receiving local ROM data. Please close and relaunch the game.');
+              return;
+            }
+            if (window.parent && window.parent !== window) {
+              window.parent.postMessage({ type: 'RETROVERSE_PLAYER_READY' }, '*');
+            }
           }
+          pingParent();
+          readyTimer = setInterval(pingParent, 250);
         } else {
           startEmulator({
             core: params.get('core'),

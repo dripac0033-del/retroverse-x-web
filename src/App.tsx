@@ -47,6 +47,7 @@ export default function App() {
   const [searching, setSearching] = useState(false)
   const [searchError, setSearchError] = useState<string | null>(null)
   const [savingId, setSavingId] = useState<string | null>(null)
+  const searchSeqRef = useRef(0)
 
   // Player modal state
   const [session, setSession] = useState<ActiveSession | null>(null)
@@ -66,25 +67,30 @@ export default function App() {
       .catch(() => {})
   }, [])
 
-  // Handle postMessage handshake for IndexedDB / imported ROM blobs
+  const postBlobToIframe = () => {
+    if (!session?.blobBuffer || !iframeRef.current?.contentWindow) return
+    const core = CONSOLE_BY_ID[session.game.consoleId]?.ejsCore ?? 'nes'
+    iframeRef.current.contentWindow.postMessage(
+      {
+        type: 'RETROVERSE_LOAD_ROM',
+        core,
+        title: session.game.title,
+        buffer: session.blobBuffer,
+      },
+      '*',
+    )
+  }
+
+  // Dual-sided postMessage handshake for IndexedDB / imported ROM blobs
   useEffect(() => {
     const onMessage = (ev: MessageEvent) => {
-      if (ev.data?.type === 'RETROVERSE_PLAYER_READY' && session?.blobBuffer && iframeRef.current?.contentWindow) {
-        const core = CONSOLE_BY_ID[session.game.consoleId]?.ejsCore ?? 'nes'
-        iframeRef.current.contentWindow.postMessage(
-          {
-            type: 'RETROVERSE_LOAD_ROM',
-            core,
-            title: session.game.title,
-            buffer: session.blobBuffer,
-          },
-          '*',
-        )
+      if (ev.data?.type === 'RETROVERSE_PLAYER_READY') {
+        postBlobToIframe()
       }
     }
     window.addEventListener('message', onMessage)
     return () => window.removeEventListener('message', onMessage)
-  }, [session])
+  })
 
   const allGames = useMemo(() => [...BUNDLED_GAMES, ...savedGames], [savedGames])
 
@@ -123,7 +129,7 @@ export default function App() {
   const launchGame = async (game: LibraryGame) => {
     const cDef = CONSOLE_BY_ID[game.consoleId]
     if (!cDef?.ejsCore) {
-      notify(`${cDef?.shortName ?? game.consoleId} requires the Android APK (RetroVerse X V2.1).`)
+      notify(`${cDef?.shortName ?? game.consoleId} requires the Android APK (RetroVerse X V2.2).`)
       return
     }
     setRecentId(game.id)
@@ -165,11 +171,16 @@ export default function App() {
       description: res.description,
       coverUrl: res.coverUrl,
       romUrl: res.corsRomUrl,
+      isBundled: res.source === 'BUILT-IN',
     }
     void launchGame(g)
   }
 
   const saveSearchResultToLibrary = async (res: StrictSearchResult) => {
+    if (res.source === 'BUILT-IN') {
+      notify(`"${res.title}" is already built into your Library!`)
+      return
+    }
     setSavingId(res.id)
     try {
       const resp = await fetch(res.corsRomUrl)
@@ -239,18 +250,27 @@ export default function App() {
   }
 
   const runStrictSearch = async (cid: string, q: string) => {
+    const seq = ++searchSeqRef.current
     setSearching(true)
     setSearchError(null)
     try {
       const items = await searchConsoleStrict(cid, q)
+      if (seq !== searchSeqRef.current) return
       setSearchResults(items)
       if (items.length === 0) {
-        setSearchError(`No Archive.org homebrew/PD files matched exact ${CONSOLE_BY_ID[cid]?.extensions.map((e) => '.' + e).join(', ')} format.`)
+        const exts = CONSOLE_BY_ID[cid]?.extensions.map((e) => '.' + e).join(', ') ?? ''
+        setSearchError(
+          q.trim()
+            ? `No verified ${exts} games matched "${q.trim()}". Try clearing the filter to browse all verified releases.`
+            : `No Archive.org files matched exact ${exts} format right now. Try again in a moment.`,
+        )
       }
     } catch (e) {
+      if (seq !== searchSeqRef.current) return
+      setSearchResults([])
       setSearchError(e instanceof Error ? e.message : 'Search failed.')
     } finally {
-      setSearching(false)
+      if (seq === searchSeqRef.current) setSearching(false)
     }
   }
 
@@ -258,11 +278,22 @@ export default function App() {
     setSearchConsole(cid)
     setSearchResults([])
     setSearchError(null)
+    void runStrictSearch(cid, searchQuery)
+  }
+
+  const openSearchTab = () => {
+    setTab('search')
+    if (searchResults.length === 0 && !searching) {
+      void runStrictSearch(searchConsole, searchQuery)
+    }
   }
 
   const openSearchForConsole = (cid: string) => {
     setTab('search')
-    switchSearchConsole(cid)
+    setSearchQuery('')
+    setSearchConsole(cid)
+    setSearchResults([])
+    setSearchError(null)
     void runStrictSearch(cid, '')
   }
 
@@ -286,7 +317,7 @@ export default function App() {
           <button className={`tab-btn ${tab === 'home' ? 'active' : ''}`} onClick={() => setTab('home')}>
             All Games ({allGames.length})
           </button>
-          <button className={`tab-btn ${tab === 'search' ? 'active' : ''}`} onClick={() => setTab('search')}>
+          <button className={`tab-btn ${tab === 'search' ? 'active' : ''}`} onClick={openSearchTab}>
             Auto-Search Web
           </button>
           <button className={`tab-btn ${tab === 'consoles' ? 'active' : ''}`} onClick={() => setTab('consoles')}>
@@ -311,7 +342,7 @@ export default function App() {
         <main>
           {lastPlayed && (
             <div className="continue-strip">
-              <ConsoleIcon consoleDef={CONSOLE_BY_ID[lastPlayed.consoleId]} size={46} />
+              <ConsoleIcon consoleDef={CONSOLE_BY_ID[lastPlayed.consoleId] ?? CONSOLES[0]} size={46} />
               <div className="continue-info">
                 <span className="badge badge-cyan">CONTINUE · {lastPlayed.extension}</span>
                 <strong>{lastPlayed.title}</strong>
@@ -332,7 +363,7 @@ export default function App() {
             <button className="btn-secondary" onClick={() => fileInputRef.current?.click()}>
               + Import ROM
             </button>
-            <button className="btn-primary" onClick={() => setTab('search')}>
+            <button className="btn-primary" onClick={openSearchTab}>
               Search By Format
             </button>
           </div>
@@ -447,7 +478,7 @@ export default function App() {
               disabled={searching}
               onClick={() => void runStrictSearch(searchConsole, searchQuery)}
             >
-              {searching ? 'Verifying files...' : `Search ${activeSearchDef?.shortName}`}
+              {searching ? 'Verifying...' : `Search ${activeSearchDef?.shortName}`}
             </button>
           </div>
 
@@ -472,21 +503,30 @@ export default function App() {
                 </span>
               </div>
               <span className={`badge ${activeSearchDef.ejsCore ? 'badge-green' : 'badge-amber'}`}>
-                {activeSearchDef.ejsCore ? 'Playable in Browser' : 'Android APK Only'}
+                {searching
+                  ? 'Inspecting files & ZIPs...'
+                  : `${searchResults.length} verified · ${activeSearchDef.ejsCore ? 'Web Playable' : 'Android APK'}`}
               </span>
             </div>
           )}
 
-          {searchError && <div className="empty-box">{searchError}</div>}
+          {searching && (
+            <div className="empty-box" style={{ marginBottom: 12 }}>
+              Searching &amp; verifying exact <strong>{activeSearchDef?.extensions.map((e) => `.${e}`).join(', ')}</strong> files (including inside ZIP archives)...
+            </div>
+          )}
 
-          {!searching && !searchError && searchResults.length === 0 && (
-            <div className="empty-box">
-              <p>
-                Every search inspects Archive.org file metadata in parallel and{' '}
-                <strong>strictly rejects</strong> PDFs, manuals, and ROMs from other consoles.
-              </p>
-              <button className="btn-primary" onClick={() => void runStrictSearch(searchConsole, searchQuery)}>
-                Find Verified {activeSearchDef?.shortName} Games
+          {!searching && searchError && (
+            <div className="empty-box" style={{ marginBottom: 12 }}>
+              <p>{searchError}</p>
+              <button
+                className="btn-primary"
+                onClick={() => {
+                  setSearchQuery('')
+                  void runStrictSearch(searchConsole, '')
+                }}
+              >
+                Show All Verified {activeSearchDef?.shortName} Games
               </button>
             </div>
           )}
@@ -494,23 +534,30 @@ export default function App() {
           <div className="search-list">
             {searchResults.map((res) => {
               const cDef = CONSOLE_BY_ID[res.consoleId] ?? CONSOLES[0]
-              const isSaved = savedGames.some((g) => g.id === res.id)
+              const isSaved = res.source === 'BUILT-IN' || savedGames.some((g) => g.id === res.id)
               return (
                 <div key={res.id} className="result-card">
-                  <img
-                    className="result-thumb"
-                    src={res.coverUrl}
-                    alt={res.title}
-                    onError={(e) => {
-                      e.currentTarget.style.display = 'none'
-                    }}
-                  />
+                  {res.coverUrl ? (
+                    <img
+                      className="result-thumb"
+                      src={res.coverUrl}
+                      alt={res.title}
+                      onError={(e) => {
+                        e.currentTarget.style.display = 'none'
+                      }}
+                    />
+                  ) : (
+                    <ConsoleIcon consoleDef={cDef} size={56} />
+                  )}
                   <div className="result-info">
                     <h3>{res.title}</h3>
                     <p>{res.description}</p>
                     <div className="badges-row">
                       <span className="badge badge-cyan">{res.extension}</span>
-                      <span className="badge badge-violet">{formatBytes(res.sizeBytes)}</span>
+                      {res.isFromZip && <span className="badge badge-amber">ZIP-VERIFIED</span>}
+                      <span className="badge badge-violet">
+                        {res.source === 'BUILT-IN' ? 'BUILT-IN' : formatBytes(res.sizeBytes)}
+                      </span>
                       <span className="badge badge-green">{res.license}</span>
                     </div>
                   </div>
@@ -520,13 +567,15 @@ export default function App() {
                         ▶ Play
                       </button>
                     )}
-                    <button
-                      className="btn-secondary"
-                      disabled={savingId === res.id || isSaved}
-                      onClick={() => void saveSearchResultToLibrary(res)}
-                    >
-                      {isSaved ? 'Saved' : savingId === res.id ? 'Saving...' : 'Save'}
-                    </button>
+                    {res.source !== 'BUILT-IN' && (
+                      <button
+                        className="btn-secondary"
+                        disabled={savingId === res.id || isSaved}
+                        onClick={() => void saveSearchResultToLibrary(res)}
+                      >
+                        {isSaved ? 'Saved' : savingId === res.id ? 'Saving...' : 'Save'}
+                      </button>
+                    )}
                   </div>
                 </div>
               )
@@ -590,6 +639,7 @@ export default function App() {
             src={session.src}
             title={session.game.title}
             allow="fullscreen; autoplay; gamepad"
+            onLoad={postBlobToIframe}
           />
         </div>
       )}
