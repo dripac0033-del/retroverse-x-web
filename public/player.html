@@ -76,6 +76,9 @@
           window.EJS_core = cfg.core;
           window.EJS_gameUrl = cfg.romUrl;
           window.EJS_gameName = cfg.title || 'RetroVerse Game';
+          if (cfg.biosUrl) {
+            window.EJS_biosUrl = cfg.biosUrl;
+          }
           window.EJS_pathtodata = 'https://cdn.emulatorjs.org/stable/data/';
           window.EJS_color = '#00E5FF';
           window.EJS_startOnLoaded = true;
@@ -113,10 +116,15 @@
             if (ev.data && ev.data.type === 'RETROVERSE_LOAD_ROM' && ev.data.buffer) {
               var blob = new Blob([ev.data.buffer], { type: 'application/octet-stream' });
               var blobUrl = URL.createObjectURL(blob);
+              var biosUrl = ev.data.biosUrl || null;
+              if (!biosUrl && ev.data.biosBuffer) {
+                biosUrl = URL.createObjectURL(new Blob([ev.data.biosBuffer], { type: 'application/octet-stream' }));
+              }
               startEmulator({
                 core: ev.data.core,
                 romUrl: blobUrl,
-                title: ev.data.title
+                title: ev.data.title,
+                biosUrl: biosUrl
               });
             }
           });
@@ -137,7 +145,8 @@
           startEmulator({
             core: params.get('core'),
             romUrl: params.get('romUrl'),
-            title: params.get('title')
+            title: params.get('title'),
+            biosUrl: params.get('biosUrl')
           });
         }
       })();

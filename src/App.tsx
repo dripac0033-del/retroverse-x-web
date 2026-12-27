@@ -10,15 +10,23 @@ import {
 } from './data/consoles'
 import {
   deleteSavedRom,
+  listSavedBiosConsoleIds,
   loadAllSavedRomMetas,
+  loadBiosBuffer,
   loadFavorites,
   loadRecentId,
   loadRomBuffer,
+  saveBiosToDb,
   saveFavorites,
   saveRecentId,
   saveRomToDb,
 } from './services/romStorage'
-import { searchConsoleStrict, type StrictSearchResult } from './services/strictSearch'
+import {
+  createSearchCursor,
+  searchConsolePageStrict,
+  type SearchCursor,
+  type StrictSearchResult,
+} from './services/strictSearch'
 
 type Tab = 'home' | 'search' | 'consoles'
 
@@ -26,6 +34,8 @@ interface ActiveSession {
   game: LibraryGame
   src: string
   blobBuffer?: ArrayBuffer
+  biosBuffer?: ArrayBuffer
+  biosUrl?: string
 }
 
 const BASE = import.meta.env.BASE_URL
@@ -40,14 +50,24 @@ export default function App() {
   const [homeQuery, setHomeQuery] = useState('')
   const [homeConsole, setHomeConsole] = useState('ALL')
 
-  // Strict per-emulator web search state
+  // Strict per-emulator infinite web search state
   const [searchConsole, setSearchConsole] = useState('nes')
   const [searchQuery, setSearchQuery] = useState('')
   const [searchResults, setSearchResults] = useState<StrictSearchResult[]>([])
   const [searching, setSearching] = useState(false)
+  const [loadingMore, setLoadingMore] = useState(false)
+  const [hasMore, setHasMore] = useState(false)
+  const [totalIndexed, setTotalIndexed] = useState(0)
+  const [searchPage, setSearchPage] = useState(0)
   const [searchError, setSearchError] = useState<string | null>(null)
   const [savingId, setSavingId] = useState<string | null>(null)
+  const [savedBiosConsoles, setSavedBiosConsoles] = useState<Set<string>>(new Set())
   const searchSeqRef = useRef(0)
+  const searchCursorRef = useRef<SearchCursor>(createSearchCursor())
+  const loadingMoreRef = useRef(false)
+  const sentinelRef = useRef<HTMLDivElement>(null)
+  const biosInputRef = useRef<HTMLInputElement>(null)
+  const biosTargetConsoleRef = useRef<string | null>(null)
 
   // Player modal state
   const [session, setSession] = useState<ActiveSession | null>(null)
@@ -65,6 +85,9 @@ export default function App() {
     loadAllSavedRomMetas()
       .then(setSavedGames)
       .catch(() => {})
+    listSavedBiosConsoleIds()
+      .then(setSavedBiosConsoles)
+      .catch(() => {})
   }, [])
 
   const postBlobToIframe = () => {
@@ -76,6 +99,8 @@ export default function App() {
         core,
         title: session.game.title,
         buffer: session.blobBuffer,
+        biosUrl: session.biosUrl,
+        biosBuffer: session.biosBuffer,
       },
       '*',
     )
@@ -135,19 +160,41 @@ export default function App() {
     setRecentId(game.id)
     saveRecentId(game.id)
 
+    const userBiosBuf = await loadBiosBuffer(game.consoleId).catch(() => null)
+    const fallbackOpenBiosUrl = cDef.openBiosUrl
+
     if (game.storedInDb) {
       const buf = await loadRomBuffer(game.id)
       if (!buf) {
         notify('Saved ROM buffer missing from browser storage.')
         return
       }
-      setSession({ game, src: `${BASE}player.html?mode=blob`, blobBuffer: buf })
+      setSession({
+        game,
+        src: `${BASE}player.html?mode=blob`,
+        blobBuffer: buf,
+        biosBuffer: userBiosBuf ?? undefined,
+        biosUrl: userBiosBuf ? undefined : fallbackOpenBiosUrl,
+      })
     } else if (game.romUrl) {
-      const src =
-        `${BASE}player.html?core=${encodeURIComponent(cDef.ejsCore)}` +
-        `&romUrl=${encodeURIComponent(game.romUrl)}` +
-        `&title=${encodeURIComponent(game.title)}`
-      setSession({ game, src })
+      if (userBiosBuf) {
+        const resp = await fetch(game.romUrl)
+        const buf = await resp.arrayBuffer()
+        setSession({
+          game,
+          src: `${BASE}player.html?mode=blob`,
+          blobBuffer: buf,
+          biosBuffer: userBiosBuf,
+        })
+      } else {
+        const biosParam = fallbackOpenBiosUrl ? `&biosUrl=${encodeURIComponent(fallbackOpenBiosUrl)}` : ''
+        const src =
+          `${BASE}player.html?core=${encodeURIComponent(cDef.ejsCore)}` +
+          `&romUrl=${encodeURIComponent(game.romUrl)}` +
+          `&title=${encodeURIComponent(game.title)}` +
+          biosParam
+        setSession({ game, src })
+      }
     }
   }
 
@@ -249,15 +296,40 @@ export default function App() {
     notify('Removed saved ROM from browser storage.')
   }
 
+  const handleImportBios = async (files: FileList | null) => {
+    const cid = biosTargetConsoleRef.current
+    if (!cid || !files || files.length === 0) return
+    const file = files[0]
+    try {
+      const buf = await file.arrayBuffer()
+      await saveBiosToDb(cid, file.name, buf)
+      setSavedBiosConsoles((prev) => new Set([...prev, cid]))
+      notify(`Saved legal BIOS "${file.name}" for ${CONSOLE_BY_ID[cid]?.shortName ?? cid}.`)
+    } catch {
+      notify('Failed to store BIOS file in browser storage.')
+    }
+  }
+
   const runStrictSearch = async (cid: string, q: string) => {
     const seq = ++searchSeqRef.current
+    const cursor = createSearchCursor()
+    searchCursorRef.current = cursor
+    loadingMoreRef.current = false
     setSearching(true)
+    setLoadingMore(false)
+    setHasMore(false)
+    setTotalIndexed(0)
+    setSearchPage(0)
     setSearchError(null)
+    setSearchResults([])
     try {
-      const items = await searchConsoleStrict(cid, q)
+      const pageRes = await searchConsolePageStrict(cid, q, cursor, 1)
       if (seq !== searchSeqRef.current) return
-      setSearchResults(items)
-      if (items.length === 0) {
+      setSearchResults(pageRes.items)
+      setHasMore(pageRes.hasMore)
+      setTotalIndexed(pageRes.totalIndexed)
+      setSearchPage(1)
+      if (pageRes.items.length === 0) {
         const exts = CONSOLE_BY_ID[cid]?.extensions.map((e) => '.' + e).join(', ') ?? ''
         setSearchError(
           q.trim()
@@ -273,6 +345,62 @@ export default function App() {
       if (seq === searchSeqRef.current) setSearching(false)
     }
   }
+
+  const loadMoreSearch = async (pages = 1) => {
+    if (searching || loadingMoreRef.current || !hasMore) return
+    const seq = searchSeqRef.current
+    const cid = searchConsole
+    const q = searchQuery
+    loadingMoreRef.current = true
+    setLoadingMore(true)
+    let curPage = searchPage
+    try {
+      for (let i = 0; i < pages; i++) {
+        if (seq !== searchSeqRef.current) return
+        const nextPageNum = curPage + 1
+        const pageRes = await searchConsolePageStrict(cid, q, searchCursorRef.current, nextPageNum)
+        if (seq !== searchSeqRef.current) return
+        curPage = nextPageNum
+        if (pageRes.items.length > 0) {
+          setSearchResults((prev) => {
+            const existingIds = new Set(prev.map((x) => x.id))
+            const fresh = pageRes.items.filter((x) => !existingIds.has(x.id))
+            return fresh.length > 0 ? [...prev, ...fresh] : prev
+          })
+        }
+        setSearchPage(curPage)
+        setHasMore(pageRes.hasMore)
+        if (pageRes.totalIndexed > 0) {
+          setTotalIndexed((prev) => Math.max(prev, pageRes.totalIndexed))
+        }
+        if (!pageRes.hasMore) break
+      }
+    } catch {
+      notify('Could not fetch more pages from Archive.org right now.')
+    } finally {
+      if (seq === searchSeqRef.current) {
+        loadingMoreRef.current = false
+        setLoadingMore(false)
+      }
+    }
+  }
+
+  // Infinite scroll IntersectionObserver sentinel for endless page loading
+  useEffect(() => {
+    if (tab !== 'search' || !hasMore || searching) return
+    const el = sentinelRef.current
+    if (!el) return
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]?.isIntersecting && !loadingMoreRef.current) {
+          void loadMoreSearch(1)
+        }
+      },
+      { rootMargin: '280px' },
+    )
+    obs.observe(el)
+    return () => obs.disconnect()
+  })
 
   const switchSearchConsole = (cid: string) => {
     setSearchConsole(cid)
@@ -333,6 +461,15 @@ export default function App() {
         hidden
         onChange={(e) => {
           void handleImportFiles(e.target.files)
+          e.target.value = ''
+        }}
+      />
+      <input
+        ref={biosInputRef}
+        type="file"
+        hidden
+        onChange={(e) => {
+          void handleImportBios(e.target.files)
           e.target.value = ''
         }}
       />
@@ -505,7 +642,10 @@ export default function App() {
               <span className={`badge ${activeSearchDef.ejsCore ? 'badge-green' : 'badge-amber'}`}>
                 {searching
                   ? 'Inspecting files & ZIPs...'
-                  : `${searchResults.length} verified · ${activeSearchDef.ejsCore ? 'Web Playable' : 'Android APK'}`}
+                  : `${searchResults.length} verified` +
+                    (totalIndexed > 0 ? ` · ~${totalIndexed.toLocaleString()} indexed` : '') +
+                    (searchPage > 0 ? ` · p.${searchPage} · ∞` : '') +
+                    ` · ${activeSearchDef.ejsCore ? 'Web' : 'APK'}`}
               </span>
             </div>
           )}
@@ -581,6 +721,34 @@ export default function App() {
               )
             })}
           </div>
+
+          {!searching && searchResults.length > 0 && (
+            <div ref={sentinelRef} className="infinite-sentinel">
+              {loadingMore ? (
+                <span>Loading page {searchPage + 1} from Archive.org...</span>
+              ) : hasMore ? (
+                <>
+                  <span>
+                    Showing {searchResults.length} verified
+                    {totalIndexed > 0 ? ` · ~${totalIndexed.toLocaleString()} indexed on Archive.org` : ''}
+                    {` (Page ${searchPage})`}
+                  </span>
+                  <div className="infinite-actions">
+                    <button className="btn-primary" onClick={() => void loadMoreSearch(1)}>
+                      Load More Games
+                    </button>
+                    <button className="btn-secondary" onClick={() => void loadMoreSearch(3)}>
+                      Turbo +3 Pages
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <span className="badge badge-green">
+                  End of verified Archive.org index ({searchResults.length} total loaded)
+                </span>
+              )}
+            </div>
+          )}
         </main>
       )}
 
@@ -605,11 +773,45 @@ export default function App() {
                       {c.ejsCore ? 'Web Playable' : 'Android APK'}
                     </span>
                     <span className="badge badge-cyan">{c.family}</span>
+                    <span
+                      className={`badge ${
+                        savedBiosConsoles.has(c.id) || c.biosStatus === 'OPEN_SOURCE'
+                          ? 'badge-green'
+                          : c.biosStatus === 'USER_DUMP'
+                            ? 'badge-amber'
+                            : 'badge-violet'
+                      }`}
+                    >
+                      {savedBiosConsoles.has(c.id)
+                        ? 'BIOS Imported'
+                        : c.biosStatus === 'OPEN_SOURCE'
+                          ? 'Open-Source BIOS'
+                          : c.biosStatus === 'HLE'
+                            ? 'HLE Built-in'
+                            : c.biosStatus === 'USER_DUMP'
+                              ? 'Import Legal BIOS'
+                              : 'No BIOS Needed'}
+                    </span>
                   </div>
+                  {c.biosNote && <p style={{ fontSize: 10, marginTop: 4 }}>{c.biosNote}</p>}
                 </div>
-                <button className="btn-secondary" onClick={() => openSearchForConsole(c.id)}>
-                  Find
-                </button>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <button className="btn-secondary" onClick={() => openSearchForConsole(c.id)}>
+                    Find
+                  </button>
+                  {(c.biosStatus === 'USER_DUMP' || c.biosStatus === 'HLE') && c.ejsCore && (
+                    <button
+                      className="btn-secondary"
+                      style={{ fontSize: 11, padding: '6px 10px' }}
+                      onClick={() => {
+                        biosTargetConsoleRef.current = c.id
+                        biosInputRef.current?.click()
+                      }}
+                    >
+                      BIOS
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
           </div>

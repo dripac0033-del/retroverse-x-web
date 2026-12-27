@@ -17,6 +17,34 @@ export interface StrictSearchResult {
   isFromZip?: boolean
 }
 
+export interface SearchCursor {
+  nextArchivePage: number
+  activePass: 1 | 2
+  seenKeys: Set<string>
+  seenIds: Set<string>
+  checkedIds: Set<string>
+  totalIndexed: number
+}
+
+export interface StrictSearchPageResult {
+  items: StrictSearchResult[]
+  page: number
+  totalIndexed: number
+  hasMore: boolean
+  cursor: SearchCursor
+}
+
+export function createSearchCursor(): SearchCursor {
+  return {
+    nextArchivePage: 1,
+    activePass: 1,
+    seenKeys: new Set<string>(),
+    seenIds: new Set<string>(),
+    checkedIds: new Set<string>(),
+    totalIndexed: 0,
+  }
+}
+
 interface ArchiveDoc {
   identifier?: string
   title?: string
@@ -31,6 +59,9 @@ interface ArchiveFile {
 }
 
 const DISC_CONSOLES = new Set(['ps1', 'ps2', 'psp', 'gc', 'wii', 'segacd', 'saturn', 'dreamcast'])
+const ARCHIVE_ROWS_PER_PAGE = 24
+const MAX_FILES_PER_ITEM = 24
+const MAX_ZIPS_PER_ITEM = 3
 
 function asText(v: string | string[] | undefined, fallback: string): string {
   if (typeof v === 'string') return v
@@ -110,17 +141,25 @@ function parseZipDirLinks(
       return am - bm
     })
   }
-  return hits.slice(0, 4)
+  return hits.slice(0, MAX_FILES_PER_ITEM)
 }
 
-async function queryArchiveDocs(searchQuery: string): Promise<ArchiveDoc[]> {
+async function queryArchiveDocs(
+  searchQuery: string,
+  page: number,
+  rows = ARCHIVE_ROWS_PER_PAGE,
+): Promise<{ docs: ArchiveDoc[]; numFound: number }> {
   const url =
     `https://archive.org/advancedsearch.php?q=${encodeURIComponent(searchQuery)}` +
-    `&fl[]=identifier&fl[]=title&fl[]=description&fl[]=creator&fl[]=licenseurl&rows=20&output=json`
-  const res = await fetchWithTimeout(url, 8000)
+    `&fl[]=identifier&fl[]=title&fl[]=description&fl[]=creator&fl[]=licenseurl` +
+    `&rows=${rows}&page=${page}&output=json`
+  const res = await fetchWithTimeout(url, 8500)
   if (!res.ok) throw new Error(`Archive.org search returned HTTP ${res.status}`)
-  const data = (await res.json()) as { response?: { docs?: ArchiveDoc[] } }
-  return data.response?.docs ?? []
+  const data = (await res.json()) as { response?: { docs?: ArchiveDoc[]; numFound?: number } }
+  return {
+    docs: data.response?.docs ?? [],
+    numFound: Number(data.response?.numFound ?? 0),
+  }
 }
 
 async function verifyArchiveDoc(
@@ -154,7 +193,7 @@ async function verifyArchiveDoc(
     return []
   }
 
-  // 1. Direct raw file matches strictly inside allowed console extensions
+  // 1. Direct raw file matches strictly inside allowed console extensions (up to 24 per item)
   const directMatches = files
     .filter((f) => {
       const name = f.name ?? ''
@@ -169,7 +208,7 @@ async function verifyArchiveDoc(
       const bm = (b.name ?? '').toLowerCase().includes(queryLower) ? 0 : 1
       return am - bm
     })
-    .slice(0, 4)
+    .slice(0, MAX_FILES_PER_ITEM)
 
   if (directMatches.length > 0) {
     return directMatches.map((match) => {
@@ -199,14 +238,14 @@ async function verifyArchiveDoc(
     })
   }
 
-  // 2. Fallback: strictly inspect up to 2 ZIP archives inside this Archive.org item
+  // 2. Fallback: strictly inspect up to 3 ZIP archives inside this Archive.org item
   const zipCandidates = files
     .filter((f) => {
       const name = f.name ?? ''
       const sz = Number(f.size ?? 0)
       return name.toLowerCase().endsWith('.zip') && sz > 0 && sz <= 200 * 1024 * 1024
     })
-    .slice(0, 2)
+    .slice(0, MAX_ZIPS_PER_ITEM)
 
   const out: StrictSearchResult[] = []
   for (const z of zipCandidates) {
@@ -239,7 +278,7 @@ async function verifyArchiveDoc(
           source: 'ARCHIVE.ORG',
           isFromZip: true,
         })
-        if (out.length >= 4) return out
+        if (out.length >= MAX_FILES_PER_ITEM) return out
       }
     } catch {
       // skip inaccessible zip directory
@@ -249,126 +288,163 @@ async function verifyArchiveDoc(
 }
 
 /**
- * Multi-pass strict per-emulator legal ROM search (CORS-ready).
- *  1) Instant 0ms matching Built-In legal ROMs for this console
- *  2) Archive.org Pass 1 (homebrew/PD/shareware/freeware/open source)
- *  3) Archive.org Pass 2 (extension-targeted fallback + demo if < 4 results)
- *  4) Inspects both raw files AND Archive.org ZIP interiors strictly against console.extensions.
+ * Infinite paginated strict per-emulator legal ROM search (CORS-ready).
+ * Removes any hard 36-item ceiling and auto-advances across Archive.org pages (up to 3 hops per call)
+ * until at least 8 new strictly verified files are found or both legal query passes finish.
  */
-export async function searchConsoleStrict(
+export async function searchConsolePageStrict(
   consoleId: string,
   query: string,
-): Promise<StrictSearchResult[]> {
+  cursor: SearchCursor = createSearchCursor(),
+  page = 1,
+): Promise<StrictSearchPageResult> {
   const consoleDef = CONSOLE_BY_ID[consoleId]
-  if (!consoleDef) return []
+  if (!consoleDef) {
+    return { items: [], page, totalIndexed: cursor.totalIndexed, hasMore: false, cursor }
+  }
 
   const allowed = new Set(consoleDef.extensions.map((e) => e.toLowerCase()))
   const maxSizeBytes = DISC_CONSOLES.has(consoleId) ? 650 * 1024 * 1024 : 120 * 1024 * 1024
   const cleanQ = query.trim().replace(/"/g, '')
   const queryLower = cleanQ.toLowerCase()
+  const pageItems: StrictSearchResult[] = []
 
-  const results: StrictSearchResult[] = []
-  const seenKeys = new Set<string>()
-
-  const pushUnique = (item: StrictSearchResult) => {
+  const pushUnique = (item: StrictSearchResult): boolean => {
     const k = `${item.identifier}|${item.fileName.toLowerCase()}`
-    if (seenKeys.has(k)) return
-    seenKeys.add(k)
-    results.push(item)
-  }
-
-  // 1. Instant matching built-in legal ROMs (0ms)
-  for (const g of BUNDLED_GAMES) {
-    if (g.consoleId !== consoleId) continue
-    if (
-      queryLower &&
-      !g.title.toLowerCase().includes(queryLower) &&
-      !g.genre.toLowerCase().includes(queryLower)
-    ) {
-      continue
-    }
-    pushUnique({
-      id: g.id,
-      identifier: g.id,
-      title: g.title,
-      consoleId: g.consoleId,
-      fileName: g.fileName,
-      extension: g.extension,
-      sizeBytes: g.sizeBytes,
-      corsRomUrl: g.romUrl ?? '',
-      coverUrl: g.coverUrl,
-      developer: g.developer,
-      license: g.license,
-      description: g.description,
-      source: 'BUILT-IN',
-      isFromZip: false,
-    })
-  }
-
-  const checkedIds = new Set<string>()
-  const userClause = cleanQ ? `AND (title:"${cleanQ}" OR "${cleanQ}")` : ''
-
-  // 2. Pass 1: targeted legal homebrew / PD / shareware / open-source search
-  const pass1Query =
-    `mediatype:software AND NOT mediatype:texts AND NOT format:"Text PDF" ` +
-    `AND (homebrew OR "public domain" OR shareware OR freeware OR "open source") ` +
-    `AND ${consoleDef.archiveKeyword} ${userClause}`
-
-  let docs: ArchiveDoc[] = []
-  let lastError: Error | null = null
-  try {
-    docs = await queryArchiveDocs(pass1Query)
-  } catch (e) {
-    lastError = e instanceof Error ? e : new Error('Archive.org unavailable')
-  }
-
-  const batch1 = docs.filter((d) => {
-    if (!d.identifier || checkedIds.has(d.identifier)) return false
-    checkedIds.add(d.identifier)
+    if (cursor.seenKeys.has(k) || cursor.seenIds.has(item.id)) return false
+    cursor.seenKeys.add(k)
+    cursor.seenIds.add(item.id)
+    pageItems.push(item)
     return true
-  }).slice(0, 12)
-
-  const verified1 = await mapWithConcurrency(batch1, 4, (doc) =>
-    verifyArchiveDoc(doc, consoleId, allowed, maxSizeBytes, queryLower),
-  )
-  for (const list of verified1) {
-    for (const item of list) pushUnique(item)
   }
 
-  // 3. Pass 2 fallback if fewer than 4 remote results found
-  const remoteCount = results.filter((r) => r.source === 'ARCHIVE.ORG').length
-  if (remoteCount < 4) {
-    const extTokens = consoleDef.extensions
-      .filter((e) => e !== 'zip' && e !== '7z')
-      .map((e) => `".${e}"`)
-      .join(' OR ')
-    const targetClause = extTokens ? `(${consoleDef.archiveKeyword} OR ${extTokens})` : consoleDef.archiveKeyword
-    const pass2Query =
-      `mediatype:software AND NOT mediatype:texts AND NOT format:"Text PDF" ` +
-      `AND (homebrew OR "public domain" OR shareware OR freeware OR "open source" OR demo OR indie) ` +
-      `AND ${targetClause} ${userClause}`
-    try {
-      const moreDocs = await queryArchiveDocs(pass2Query)
-      const batch2 = moreDocs.filter((d) => {
-        if (!d.identifier || checkedIds.has(d.identifier)) return false
-        checkedIds.add(d.identifier)
-        return true
-      }).slice(0, 10)
-
-      const verified2 = await mapWithConcurrency(batch2, 4, (doc) =>
-        verifyArchiveDoc(doc, consoleId, allowed, maxSizeBytes, queryLower),
-      )
-      for (const list of verified2) {
-        for (const item of list) pushUnique(item)
+  // Page 1: instant matching built-in legal ROMs (0ms)
+  if (page === 1) {
+    for (const g of BUNDLED_GAMES) {
+      if (g.consoleId !== consoleId) continue
+      if (
+        queryLower &&
+        !g.title.toLowerCase().includes(queryLower) &&
+        !g.genre.toLowerCase().includes(queryLower)
+      ) {
+        continue
       }
-    } catch (e) {
-      if (!lastError) lastError = e instanceof Error ? e : new Error('Archive.org fallback failed')
+      pushUnique({
+        id: g.id,
+        identifier: g.id,
+        title: g.title,
+        consoleId: g.consoleId,
+        fileName: g.fileName,
+        extension: g.extension,
+        sizeBytes: g.sizeBytes,
+        corsRomUrl: g.romUrl ?? '',
+        coverUrl: g.coverUrl,
+        developer: g.developer,
+        license: g.license,
+        description: g.description,
+        source: 'BUILT-IN',
+        isFromZip: false,
+      })
     }
   }
 
-  if (results.length === 0 && lastError) {
+  const userClause = cleanQ ? `AND (title:"${cleanQ}" OR "${cleanQ}")` : ''
+  const extTokens = consoleDef.extensions
+    .filter((e) => e !== 'zip' && e !== '7z')
+    .map((e) => `".${e}"`)
+    .join(' OR ')
+  const pass2Target = extTokens
+    ? `(${consoleDef.archiveKeyword} OR ${extTokens})`
+    : consoleDef.archiveKeyword
+
+  const passQueries: [string, string] = [
+    `mediatype:software AND NOT mediatype:texts AND NOT format:"Text PDF" ` +
+      `AND (homebrew OR "public domain" OR shareware OR freeware OR "open source") ` +
+      `AND ${consoleDef.archiveKeyword} ${userClause}`,
+    `mediatype:software AND NOT mediatype:texts AND NOT format:"Text PDF" ` +
+      `AND (homebrew OR "public domain" OR shareware OR freeware OR "open source" OR demo OR indie) ` +
+      `AND ${pass2Target} ${userClause}`,
+  ]
+
+  let hasMore = true
+  let remoteAdded = 0
+  let lastError: Error | null = null
+  let hops = 0
+
+  while (hops < 3 && remoteAdded < 8 && hasMore) {
+    hops++
+    const q = passQueries[cursor.activePass - 1]
+    let resp: { docs: ArchiveDoc[]; numFound: number }
+    try {
+      resp = await queryArchiveDocs(q, cursor.nextArchivePage, ARCHIVE_ROWS_PER_PAGE)
+    } catch (e) {
+      lastError = e instanceof Error ? e : new Error('Archive.org unavailable')
+      if (cursor.activePass === 1) {
+        cursor.activePass = 2
+        cursor.nextArchivePage = 1
+      }
+      break
+    }
+
+    if (resp.numFound > cursor.totalIndexed) {
+      cursor.totalIndexed = resp.numFound
+    }
+
+    if (resp.docs.length === 0) {
+      if (cursor.activePass === 1) {
+        cursor.activePass = 2
+        cursor.nextArchivePage = 1
+        continue
+      } else {
+        hasMore = false
+        break
+      }
+    }
+
+    const batch = resp.docs.filter((d) => {
+      if (!d.identifier || cursor.checkedIds.has(d.identifier)) return false
+      cursor.checkedIds.add(d.identifier)
+      return true
+    })
+
+    const verifiedLists = await mapWithConcurrency(batch, 4, (doc) =>
+      verifyArchiveDoc(doc, consoleId, allowed, maxSizeBytes, queryLower),
+    )
+    for (const list of verifiedLists) {
+      for (const item of list) {
+        if (pushUnique(item)) remoteAdded++
+      }
+    }
+
+    const fetchedUpTo = cursor.nextArchivePage * ARCHIVE_ROWS_PER_PAGE
+    cursor.nextArchivePage++
+    if (resp.numFound > 0 && fetchedUpTo >= resp.numFound) {
+      if (cursor.activePass === 1) {
+        cursor.activePass = 2
+        cursor.nextArchivePage = 1
+      } else {
+        hasMore = false
+      }
+    }
+  }
+
+  if (pageItems.length === 0 && lastError && page === 1) {
     throw lastError
   }
 
-  return results.slice(0, 36)
+  return {
+    items: pageItems,
+    page,
+    totalIndexed: cursor.totalIndexed,
+    hasMore,
+    cursor,
+  }
+}
+
+export async function searchConsoleStrict(
+  consoleId: string,
+  query: string,
+): Promise<StrictSearchResult[]> {
+  const res = await searchConsolePageStrict(consoleId, query, createSearchCursor(), 1)
+  return res.items
 }
